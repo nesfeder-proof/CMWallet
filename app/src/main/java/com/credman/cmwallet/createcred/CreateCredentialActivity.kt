@@ -14,6 +14,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -82,23 +83,30 @@ class CreateCredentialActivity : ComponentActivity() {
         pendingWebPermissionRequests.clear()
     }
 
+    private val launchedFromLink by lazy { intent.action == Intent.ACTION_VIEW }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
             Log.d(TAG, "New CreateCredentialActivity")
-            val request = PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent)
-            if (request == null) {
-                Log.e(TAG, "[CreateCredentialActivity] Got empty request!")
-                finish()
-                return
+            if (launchedFromLink && intent.data != null) {
+                Log.i(TAG, "[CreateCredentialActivity] credential offer link ${intent.data}")
+                viewModel.onNewOffer(intent.data!!)
+            } else {
+                val request = PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent)
+                if (request == null) {
+                    Log.e(TAG, "[CreateCredentialActivity] Got empty request!")
+                    finish()
+                    return
+                }
+
+                val origin = request.callingAppInfo.getOrigin(
+                    CmWalletApplication.credentialRepo.privAppsJson
+                ) ?: ""
+                Log.i(TAG, "[CreateCredentialActivity] origin $origin")
+
+                viewModel.onNewRequest(request)
             }
-
-            val origin = request.callingAppInfo.getOrigin(
-                CmWalletApplication.credentialRepo.privAppsJson
-            ) ?: ""
-            Log.i(TAG, "[CreateCredentialActivity] origin $origin")
-
-            viewModel.onNewRequest(request)
         }
         setContent {
             CMWalletTheme {
@@ -225,10 +233,23 @@ class CreateCredentialActivity : ComponentActivity() {
 
     private fun handleUiResult(r: Result?) {
         when (r) {
-            is Result.Error -> finishWithError(r.msg)
-            is Result.Response -> finishWithResponse(r.response, r.newEntryId)
+            is Result.Error -> if (launchedFromLink) {
+                finishWithToast(r.msg ?: "Could not add the credential")
+            } else {
+                finishWithError(r.msg)
+            }
+            is Result.Response -> if (launchedFromLink) {
+                finishWithToast("Added to CMWallet")
+            } else {
+                finishWithResponse(r.response, r.newEntryId)
+            }
             else -> {} // No-op
         }
+    }
+
+    private fun finishWithToast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        finish()
     }
 
     private fun finishWithResponse(response: CreateCredentialResponse, newEntryId: String) {

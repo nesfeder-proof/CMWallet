@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import androidx.credentials.CreateCredentialResponse
 import androidx.credentials.CreateDigitalCredentialResponse
 import androidx.credentials.ExperimentalDigitalCredentialApi
+import androidx.credentials.provider.CallingAppInfo
 import androidx.credentials.provider.ProviderCreateCredentialRequest
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -40,6 +41,10 @@ import com.credman.cmwallet.openid4vp.OpenId4VP
 import com.credman.cmwallet.sdjwt.IssuerJwt
 import com.credman.cmwallet.toBase64UrlNoPadding
 import com.credman.cmwallet.toFixedByteArray
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.request.get
+import io.ktor.client.statement.bodyAsText
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.security.interfaces.ECPublicKey
@@ -77,11 +82,32 @@ class CreateCredentialViewModel : ViewModel() {
 
     private lateinit var openId4VCI: OpenId4VCI
 
+    private val httpClient = HttpClient(CIO)
+
     fun onNewRequest(request: ProviderCreateCredentialRequest) {
         viewModelScope.launch {
             processRequest(request)
         }
         Log.d(TAG, "Done")
+    }
+
+    fun onNewOffer(uri: Uri) {
+        viewModelScope.launch {
+            uiState = CreateCredentialUiState()
+            try {
+                val offerJson = uri.getQueryParameter("credential_offer")
+                    ?: uri.getQueryParameter("credential_offer_uri")?.let { offerUri ->
+                        Log.d(TAG, "Dereferencing credential offer uri: $offerUri")
+                        httpClient.get(offerUri).bodyAsText()
+                    }
+                    ?: throw IllegalArgumentException("Link has neither credential_offer nor credential_offer_uri")
+                Log.d(TAG, "Credential offer received: $offerJson")
+                processOffer(offerJson, callingAppInfo = null)
+            } catch (e: Exception) {
+                Log.e(TAG, "Exception processing credential offer link", e)
+                onError("Invalid credential offer")
+            }
+        }
     }
 
     fun onCode(code: String, redirectUrl: String?) {
@@ -307,80 +333,10 @@ class CreateCredentialViewModel : ViewModel() {
                 require(digitalCredentialCreateRequest.has("data")) { "request json missing required field data" }
 
                 if (setOf("openid4vci1.0", "openid4vci", "openid4vci-v1").contains(digitalCredentialCreateRequest.getString("protocol"))) {
-                    openId4VCI =
-                        OpenId4VCI(digitalCredentialCreateRequest.getJSONObject("data").toString())
-                    // Figure out auth server
-                    val authServer = openId4VCI.authServerIdentifier()
-                    require(openId4VCI.credentialOffer.grants != null)
-
-                    if (openId4VCI.credentialOffer.grants!!.preAuthorizedCode != null) {
-                        val grant = openId4VCI.credentialOffer.grants!!.preAuthorizedCode
-                        val scope = openId4VCI.credentialOffer.credentialConfigurationIds.first()
-                        val tokenResponse = openId4VCI.requestTokenFromEndpoint(
-                            authServer, TokenRequest(
-                                grantType = "urn:ietf:params:oauth:grant-type:pre-authorized_code",
-                                preAuthorizedCode = grant?.preAuthorizedCode,
-                                txCode = "123456",
-                                clientId = WALLET_CLIENT_ID,
-                                scope = scope
-                            )
-                        )
-                        Log.i(TAG, "tokenResponse $tokenResponse")
-                        processToken(tokenResponse, tokenRequestScope = scope)
-
-                    } else if (openId4VCI.credentialOffer.grants!!.authorizationCode != null) {
-                        val grant = openId4VCI.credentialOffer.grants!!.authorizationCode!!
-                        Log.d(TAG, "Grant: $grant")
-                        if (grant.vpRequest != null) {
-                            val openId4VPRequest = OpenId4VP(
-                                JSONObject(grant.vpRequest),
-                                computeClientId(request.callingAppInfo)
-                            )
-                            val selectedCredential = CmWalletApplication.credentialRepo.getCredential("id1")
-                                ?: throw RuntimeException("Selected credential not found")
-                            val matchedCredential =
-                                openId4VPRequest.performQueryOnCredential(selectedCredential)
-                            val vpResponse = createOpenID4VPResponse(
-                                openId4VPRequest,
-                                "wallet",
-                                listOf(com.credman.cmwallet.getcred.MatchedCredential(
-                                    selectedCredential,
-                                    matchedCredential
-                                ))
-                            )
-                            uiState = uiState.copy(vpResponse = selectedCredential, tmpCode = grant)
-
-                        } else {
-                            val parResponse = openId4VCI.requestParEndpoint()
-                            val authServerUrl = if (parResponse == null) {
-                                Uri.parse(openId4VCI.authEndpoint(authServer))
-                                    .buildUpon()
-                                    .appendQueryParameter("response_type", "code")
-                                    .appendQueryParameter("state", Uuid.random().toString())
-                                    .appendQueryParameter("redirect_uri", "http://localhost")
-                                    .appendQueryParameter("issuer_state", grant?.issuerState ?: "")
-                                    .appendQueryParameter("scope",
-                                        openId4VCI.credentialOffer.credentialConfigurationIds.first()
-                                    )
-                                    .build()
-                            } else {
-                                Uri.parse(openId4VCI.authEndpoint(authServer))
-                                    .buildUpon()
-                                    .appendQueryParameter("client_id", WALLET_CLIENT_ID)
-                                    .appendQueryParameter("request_uri", parResponse.requestUri)
-                                    .build()
-                            }
-
-                            Log.d(TAG, "authServerUrl: $authServerUrl")
-                            uiState = uiState.copy(authServer = AuthServerUiState(
-                                url = authServerUrl.toString(),
-                                redirectUrl = "http://localhost",
-                                state = "state"
-                            ))
-                        }
-                    } else {
-                        throw IllegalArgumentException("Missing grants")
-                    }
+                    processOffer(
+                        digitalCredentialCreateRequest.getJSONObject("data").toString(),
+                        request.callingAppInfo
+                    )
                     return
                 }
             }
@@ -388,6 +344,83 @@ class CreateCredentialViewModel : ViewModel() {
         } catch (e: Exception) {
             Log.e(TAG, "Exception processing request", e)
             onError("Invalid request")
+        }
+    }
+
+    @OptIn(ExperimentalUuidApi::class)
+    private suspend fun processOffer(offerJson: String, callingAppInfo: CallingAppInfo?) {
+        openId4VCI = OpenId4VCI(offerJson)
+        // Figure out auth server
+        val authServer = openId4VCI.authServerIdentifier()
+        require(openId4VCI.credentialOffer.grants != null)
+
+        if (openId4VCI.credentialOffer.grants!!.preAuthorizedCode != null) {
+            val grant = openId4VCI.credentialOffer.grants!!.preAuthorizedCode
+            val scope = openId4VCI.credentialOffer.credentialConfigurationIds.first()
+            val tokenResponse = openId4VCI.requestTokenFromEndpoint(
+                authServer, TokenRequest(
+                    grantType = "urn:ietf:params:oauth:grant-type:pre-authorized_code",
+                    preAuthorizedCode = grant?.preAuthorizedCode,
+                    txCode = "123456",
+                    clientId = WALLET_CLIENT_ID,
+                    scope = scope
+                )
+            )
+            Log.i(TAG, "tokenResponse $tokenResponse")
+            processToken(tokenResponse, tokenRequestScope = scope)
+
+        } else if (openId4VCI.credentialOffer.grants!!.authorizationCode != null) {
+            val grant = openId4VCI.credentialOffer.grants!!.authorizationCode!!
+            Log.d(TAG, "Grant: $grant")
+            if (grant.vpRequest != null) {
+                val openId4VPRequest = OpenId4VP(
+                    JSONObject(grant.vpRequest),
+                    computeClientId(requireNotNull(callingAppInfo) { "vp_request needs a calling app" })
+                )
+                val selectedCredential = CmWalletApplication.credentialRepo.getCredential("id1")
+                    ?: throw RuntimeException("Selected credential not found")
+                val matchedCredential =
+                    openId4VPRequest.performQueryOnCredential(selectedCredential)
+                val vpResponse = createOpenID4VPResponse(
+                    openId4VPRequest,
+                    "wallet",
+                    listOf(com.credman.cmwallet.getcred.MatchedCredential(
+                        selectedCredential,
+                        matchedCredential
+                    ))
+                )
+                uiState = uiState.copy(vpResponse = selectedCredential, tmpCode = grant)
+
+            } else {
+                val parResponse = openId4VCI.requestParEndpoint()
+                val authServerUrl = if (parResponse == null) {
+                    Uri.parse(openId4VCI.authEndpoint(authServer))
+                        .buildUpon()
+                        .appendQueryParameter("response_type", "code")
+                        .appendQueryParameter("state", Uuid.random().toString())
+                        .appendQueryParameter("redirect_uri", "http://localhost")
+                        .appendQueryParameter("issuer_state", grant?.issuerState ?: "")
+                        .appendQueryParameter("scope",
+                            openId4VCI.credentialOffer.credentialConfigurationIds.first()
+                        )
+                        .build()
+                } else {
+                    Uri.parse(openId4VCI.authEndpoint(authServer))
+                        .buildUpon()
+                        .appendQueryParameter("client_id", WALLET_CLIENT_ID)
+                        .appendQueryParameter("request_uri", parResponse.requestUri)
+                        .build()
+                }
+
+                Log.d(TAG, "authServerUrl: $authServerUrl")
+                uiState = uiState.copy(authServer = AuthServerUiState(
+                    url = authServerUrl.toString(),
+                    redirectUrl = "http://localhost",
+                    state = "state"
+                ))
+            }
+        } else {
+            throw IllegalArgumentException("Missing grants")
         }
     }
 
