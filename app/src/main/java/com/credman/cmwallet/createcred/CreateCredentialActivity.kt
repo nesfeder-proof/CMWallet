@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.service.credentials.CredentialProviderService
 import android.util.Log
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -316,6 +317,8 @@ class CreateCredentialActivity : ComponentActivity() {
                 WebView(it).apply {
                     clearCache(true)
                     settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                     this.layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
